@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Agent 工作流</title>
+  <style>
+    *{box-sizing:border-box}body{margin:0;font:15px system-ui,-apple-system,sans-serif;color:#203a33;background:#f4f7f5}header{padding:20px 5%;background:#fff;border-bottom:1px solid #dfe8e2}main{max-width:1150px;margin:32px auto;padding:0 20px;display:grid;grid-template-columns:1fr 1fr;gap:20px}.card{background:#fff;border:1px solid #e0e9e4;border-radius:14px;padding:22px}h1{font-size:21px;margin:0}h2{font-size:16px;margin:0 0 16px}p{color:#6e8278;line-height:1.6}textarea{width:100%;min-height:120px;border:1px solid #d6e3db;border-radius:9px;padding:12px;font:inherit;resize:vertical}button{background:#1b745a;color:#fff;border:0;border-radius:8px;padding:10px 16px;margin-top:10px;cursor:pointer}.node{border:1px solid #d5e8dc;border-radius:8px;padding:10px;background:#f8fcf9}.edge{font-size:12px;color:#729181;padding:7px 12px;white-space:pre-wrap}pre{white-space:pre-wrap;word-break:break-word;background:#f5f8f6;padding:12px;border-radius:8px;color:#385548}@media(max-width:700px){main{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+<header><h1 id="title">Agent 工作流</h1></header>
+<main>
+  <section class="card"><h2>输入需求</h2><p id="description"></p><textarea id="input" placeholder="输入要处理的内容"></textarea><button id="run">运行工作流</button><h2 style="margin-top:24px">运行结果</h2><pre id="output">尚未运行</pre></section>
+  <section class="card"><h2>工作流</h2><div id="graph"></div></section>
+</main>
+<script>
+let currentThread=null;
+const byId=(id)=>document.getElementById(id);
+async function loadDesign(){const r=await fetch('/api/design');const d=await r.json();byId('title').textContent=d.name;byId('description').textContent=d.description;const graph=byId('graph');for(const n of d.nodes){const box=document.createElement('div');box.className='node';box.textContent=n.label+' · '+n.responsibility;graph.appendChild(box);for(const e of d.edges.filter(x=>x.source===n.id)){const line=document.createElement('div');line.className='edge';const target=d.nodes.find(x=>x.id===e.target);line.textContent='↓ '+(e.condition?e.condition+' → ':'')+(target?target.label:e.target);graph.appendChild(line);}}}
+byId('run').addEventListener('click',async()=>{const text=byId('input').value;const url=currentThread?'/api/reply':'/api/run';const body=currentThread?{thread_id:currentThread,answer:text}:{input:text};byId('output').textContent='正在运行…';try{const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw new Error(data.detail||'运行失败');currentThread=data.status==='waiting'?data.thread_id:null;byId('output').textContent=data.status==='waiting'?(typeof data.question==='string'?data.question:JSON.stringify(data.question,null,2)):(data.output||'已完成');}catch(e){byId('output').textContent=e.message}});
+loadDesign().catch(()=>{byId('description').textContent='无法载入工作流设计。'});
+</script>
+</body></html>
