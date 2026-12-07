@@ -55,6 +55,8 @@ def _edit_targets(root: Path, patch: RepairPatch) -> list[tuple[Path, str]]:
             raise ValueError("修复路径必须位于项目目录内。")
         if any(part in EXCLUDED or part.startswith(".env") for part in relative.parts):
             raise ValueError("修复路径不能访问密钥或运行环境。")
+        if relative.as_posix() in {"docs/requirements.json", "docs/requirements.md"}:
+            raise ValueError("自动修复不能修改已确认的需求快照。")
         if relative.as_posix() in {"backend/agent_factory/runner.py", "backend/agent_factory/container_runtime.py",
                                   "backend/agent_factory/sandbox_worker.py", "backend/agent_factory/gateway.py",
                                   "backend/agent_factory/proxy.py"}:

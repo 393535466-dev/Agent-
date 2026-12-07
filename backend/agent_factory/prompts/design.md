@@ -7,3 +7,5 @@
 自定义代码可用的内置名称只有 abs、all、any、bool、dict、enumerate、float、int、isinstance、len、list、max、min、range、reversed、round、set、sorted、str、sum、tuple、zip、Exception、KeyError、TypeError、ValueError。不要调用其他内置名称。
 
 如果需求明确要求调用模型，必须有 kind 为 llm 的节点；如果要求统计字符数，必须有 tool 为 count_text 的节点。不要遗漏需求中的分支和验收条件。
+
+若需求涉及外部业务工具，在顶层 business_tools 数组中逐项声明 id、name、description、effect（read 或 write）、method（GET、POST、PUT、PATCH、DELETE）、parameter_schema（JSON Schema 对象）、endpoint_env（大写环境变量名称）、credential_env（环境变量名称或 null）、test_environment、user_authorization、status（not_configured、planned 或 simulated）、requires_consent、idempotency_notes、audit_notes。只读仅用 GET；写入必须要求人工授权，声明中的配置或授权只代表待确认信息，不证明已经接入。实际写入节点使用 tool="business_write"，tool_parameters 包含 {"business_tool_id":"对应 id"}；它只产生明确标注的模拟结果，不执行真实写入。只读业务查询使用现有 http_request 受控代理。禁止把凭据或真实地址写入设计。

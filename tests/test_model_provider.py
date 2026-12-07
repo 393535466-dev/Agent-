@@ -201,3 +201,15 @@ async def test_repeated_invalid_json_stops_after_three_attempts():
     with pytest.raises(ModelResponseError):
         await provider.analyze([Message(role="user", content="做个摘要")])
     assert len(attempts) == 3
+
+
+@pytest.mark.asyncio
+async def test_gateway_reports_safe_budget_error_instead_of_generic_failure(monkeypatch):
+    from agent_factory import model_provider
+    from agent_factory.models import Message
+    monkeypatch.setattr(model_provider, 'gateway_available', lambda: True)
+    def rejected(*args): raise RuntimeError('真实模型调用次数已用完。')
+    monkeypatch.setattr(model_provider, 'request_gateway', rejected)
+    provider = model_provider.DeepSeekProvider('')
+    with pytest.raises(model_provider.ModelUnavailableError, match='次数'):
+        await provider.analyze([Message(role='user', content='测试')])

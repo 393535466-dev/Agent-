@@ -10,7 +10,8 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent_factory.generation import GeneratedProject, design_mermaid, export_project, validate_project_spec
-from agent_factory.models import ProjectSpec
+from agent_factory.models import ProjectSpec, RequirementItem
+from agent_factory.requirements import validate_requested_capabilities
 from agent_factory.storage import redact
 
 
@@ -47,6 +48,7 @@ class ValidationReport(BaseModel):
     graph: CheckResult
     sandbox: CheckResult
     coverage: CheckResult = Field(default_factory=lambda: CheckResult(status="not_run", detail="尚未运行。"))
+    requirements: CheckResult = Field(default_factory=lambda: CheckResult(status="skipped", detail="未提供确认需求快照。"))
     live_model: CheckResult
     live_tools: CheckResult
     repairs: list[dict] = Field(default_factory=list)
@@ -108,6 +110,19 @@ class SandboxRunner:
                 raise ValueError("工作流设计文件过大。")
             spec = ProjectSpec.model_validate_json(design.read_text(encoding="utf-8"))
             validate_project_spec(spec)
+            requirements = project / "docs" / "requirements.json"
+            if requirements.is_symlink():
+                raise ValueError("需求快照不能是符号链接。")
+            if requirements.is_file():
+                if requirements.stat().st_size > 2_000_000:
+                    raise ValueError("需求快照过大。")
+                snapshot = json.loads(requirements.read_text(encoding="utf-8"))
+                if not isinstance(snapshot, dict) or not isinstance(snapshot.get("items"), list) or not isinstance(snapshot.get("material_version"), int):
+                    raise ValueError("需求快照格式无效。")
+                items = [RequirementItem.model_validate(item) for item in snapshot["items"]]
+                if spec.kind != "factory":
+                    messages = [{"role": "user", "content": item.value or ""} for item in items if item.status in {"confirmed", "accepted"}]
+                    validate_requested_capabilities(spec, messages)
             for path in (project / "backend").rglob("*.py"):
                 if path.is_symlink():
                     raise ValueError("项目包含不能验证的符号链接。")
@@ -153,15 +168,25 @@ class SandboxRunner:
             detail="真实模型调用已验证。" if evidence.live_model_passed else (
                 "未完成真实模型调用；请查看隔离运行详情及模型代理配置。" if policy.require_live_model else "此工作流不需要真实模型调用。"),
         )
-        live_tools = CheckResult(
-            status="passed" if evidence.live_tools_passed else ("blocked" if policy.require_live_tools else "skipped"),
-            detail="真实业务工具已验证。" if evidence.live_tools_passed else (
-                "未完成真实业务工具调用；请查看代理配置及隔离运行详情。" if policy.require_live_tools else "此工作流不需要真实业务工具。"),
-        )
+        simulated_write = any(node.kind == "tool" and node.tool == "business_write" for node in spec.nodes)
+        if simulated_write:
+            live_tools = CheckResult(status="blocked", detail="写入工具仅进行了模拟，真实连接器、测试环境与人工授权尚未验证。")
+        else:
+            live_tools = CheckResult(
+                status="passed" if evidence.live_tools_passed else ("blocked" if policy.require_live_tools else "skipped"),
+                detail="真实业务工具已验证。" if evidence.live_tools_passed else (
+                    "未完成真实业务工具调用；请查看代理配置及隔离运行详情。" if policy.require_live_tools else "此工作流不需要真实业务工具。"),
+            )
+        snapshot_path = project / "docs" / "requirements.json"
+        confirmed = []
+        if snapshot_path.is_file():
+            snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            confirmed = snapshot.get("items", [])
+        requirements = CheckResult(status="blocked", detail="已保存确认需求；自动运行检查不能证明全部功能与约束均已实现，请逐项人工核对。") if confirmed else CheckResult(status="skipped", detail="未提供确认需求快照。")
         overall = "failed" if graph.status == "failed" or sandbox.status == "failed" else (
-            "partial" if live_model.status == "blocked" or live_tools.status == "blocked" or coverage.status == "blocked" else "passed")
+            "partial" if live_model.status == "blocked" or live_tools.status == "blocked" or coverage.status == "blocked" or requirements.status == "blocked" else "passed")
         report = ValidationReport(overall=overall, static=static, graph=graph, sandbox=sandbox,
-                                  coverage=coverage, live_model=live_model, live_tools=live_tools)
+                                  coverage=coverage, requirements=requirements, live_model=live_model, live_tools=live_tools)
         if matches and evidence.mermaid:
             diagram = design_mermaid(spec) if spec.kind == "factory" else evidence.mermaid
             (project / "docs" / "workflow.mmd").write_text(diagram, encoding="utf-8")

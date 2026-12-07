@@ -100,3 +100,101 @@ describe("Agent 工厂工作台", () => {
     expect(screen.getByText("修复后的职责")).toBeTruthy();
   });
 });
+
+it("上传资料后可以不输入文字直接开始分析，并展示引用来源", async () => {
+  const id = "a".repeat(32);
+  const material = { id: "b".repeat(32), filename: "prd.md", size: 10, status: "ready", message: "", segment_count: 1 };
+  const sourced = { ...waiting, project_id: id, materials: [material], assessment: { ...waiting.assessment,
+    items: [{ ...waiting.assessment.items[0], source: "document", evidence: [{ segment_id: "x", filename: "prd.md", path: "prd.md", locator: "第 1 行", quote: "生成日报" }] }] } };
+  vi.stubGlobal("fetch", vi.fn((url: string, options?: RequestInit) => {
+    if (url === "/api/health") return reply({ model_configured: true, sandbox_available: true });
+    if (url === "/api/materials/drafts") return reply({ project_id: id });
+    if (url === `/api/materials/${id}/files/batch`) return reply({ project_id: id, materials: [material], project: null });
+    if (url === "/api/projects" && options?.method === "POST") return reply(sourced);
+    return reply({ detail: "不存在" }, false);
+  }));
+  render(<App />);
+  fireEvent.change(screen.getByLabelText("上传资料"), { target: { files: [new File(["生成日报"], "prd.md", { type: "text/markdown" })] } });
+  await screen.findByText("prd.md");
+  fireEvent.click(screen.getByRole("button", { name: "开始分析" }));
+  await screen.findByText("谁会使用它？");
+  fireEvent.click(screen.getByRole("button", { name: "查看明细" }));
+  expect(screen.getByText(/第 1 行/)).toBeTruthy();
+  expect(screen.getByText(/生成日报/)).toBeTruthy();
+});
+
+it("在线识别前需要明确确认发送原文件", async () => {
+  const id = "c".repeat(32); const fileId = "d".repeat(32);
+  const material = { id: fileId, filename: "scan.pdf", size: 10, status: "needs_ocr", message: "需要识别", segment_count: 0 };
+  const fetchMock = vi.fn((url: string, options?: RequestInit) => {
+    if (url === "/api/health") return reply({ model_configured: true, sandbox_available: true });
+    if (url === "/api/materials/drafts") return reply({ project_id: id });
+    if (url === `/api/materials/${id}/files/batch`) return reply({ materials: [material], project: null });
+    if (url.endsWith("/online") && options?.method === "POST") return reply({ status: "processing" });
+    if (url === `/api/materials/${id}`) return reply({ materials: [material], processing: false });
+    return reply({ detail: "不存在" }, false);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const confirmation = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  render(<App />);
+  fireEvent.change(screen.getByLabelText("上传资料"), { target: { files: [new File(["x"], "scan.pdf")] } });
+  await screen.findByText("scan.pdf");
+  fireEvent.click(screen.getByRole("button", { name: "在线识别文字" }));
+  expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/online"))).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "在线识别文字" }));
+  await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/online"))).toBe(true));
+  confirmation.mockRestore();
+});
+
+it("节点详情显示写入工具声明与模拟状态", async () => {
+  const business = { id: "ticket", name: "创建工单", effect: "write", method: "POST", endpoint_env: "TICKET_API_URL", credential_env: "TICKET_API_TOKEN", status: "planned", test_environment: false, requires_consent: true };
+  const withTool = { ...designed, spec: { ...designed.spec, business_tools: [business], nodes: designed.spec.nodes.map((node, i) => i ? node : { ...node, tool: "business_write", tool_parameters: { business_tool_id: "ticket" } }) } };
+  localStorage.setItem("agent-factory-project", "abc123");
+  vi.stubGlobal("fetch", vi.fn((url: string) => url === "/api/health" ? reply({ model_configured: true, sandbox_available: true }) : reply(withTool)));
+  render(<App />);
+  await screen.findByRole("button", { name: "分析需求" });
+  expect(screen.getByText(/TICKET_API_URL/)).toBeTruthy();
+  expect(screen.getByText(/仅模拟/)).toBeTruthy();
+});
+
+it("切换新项目后，迟到的资料范围请求不会恢复旧任务", async () => {
+  const id = "e".repeat(32), fileId = "f".repeat(32);
+  const material = { id: fileId, filename: "prd.md", size: 10, status: "ready", message: "", segment_count: 1 };
+  let finish!: (value: Response) => void;
+  const pending = new Promise<Response>((resolve) => { finish = resolve; });
+  vi.stubGlobal("fetch", vi.fn((url: string) => {
+    if (url === "/api/health") return reply({ model_configured: true, sandbox_available: true });
+    if (url === "/api/materials/drafts") return reply({ project_id: id });
+    if (url === `/api/materials/${id}/files/batch`) return reply({ materials: [material], project: null });
+    if (url.endsWith("/inclusion")) return pending;
+    return reply({ detail: "不存在" }, false);
+  }));
+  render(<App />);
+  fireEvent.change(screen.getByLabelText("上传资料"), { target: { files: [new File(["x"], "prd.md")] } });
+  await screen.findByText("prd.md");
+  fireEvent.click(screen.getByRole("button", { name: "跳过此资料" }));
+  fireEvent.click(screen.getByRole("button", { name: "＋ 新建项目" }));
+  await act(async () => { finish(await reply({ materials: [material], project: waiting })); await pending; });
+  expect(screen.queryByText("prd.md")).toBeNull();
+  expect(screen.getByText("把你的想法告诉我")).toBeTruthy();
+});
+
+it("引用可打开超过前二十段的对应完整原文", async () => {
+  const id = "a".repeat(32), fileId = "b".repeat(32);
+  const material = { id: fileId, filename: "prd.md", size: 10, status: "ready", message: "", segment_count: 25 };
+  const sourced = { ...waiting, project_id: id, materials: [material], assessment: { ...waiting.assessment,
+    items: [{ ...waiting.assessment.items[0], source: "document", evidence: [{ material_id: fileId, segment_id: "deep", filename: "prd.md", path: "prd.md", locator: "第 25 行", quote: "关键验收" }] }] } };
+  const segments = Array.from({ length: 24 }, (_, i) => ({ id: `s${i}`, path: "prd.md", locator: `第 ${i + 1} 行`, text: "普通片段" }));
+  segments.push({ id: "deep", path: "prd.md", locator: "第 25 行", text: "前文".repeat(300) + "关键验收" });
+  localStorage.setItem("agent-factory-project", id);
+  vi.stubGlobal("fetch", vi.fn((url: string) => {
+    if (url === "/api/health") return reply({ model_configured: true, sandbox_available: true });
+    if (url.endsWith("/sources")) return reply({ status: "ready", segments, skipped: [], missing_locations: [], message: "", visual_warning: false });
+    return reply(sourced);
+  }));
+  render(<App />);
+  await screen.findByText("prd.md");
+  fireEvent.click(screen.getByRole("button", { name: "查看明细" }));
+  fireEvent.click(screen.getByRole("button", { name: /第 25 行/ }));
+  await waitFor(() => expect(screen.getByText(/前文前文前文/).textContent).toContain("关键验收"));
+});

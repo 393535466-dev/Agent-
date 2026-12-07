@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Callable, TypedDict
 
 import aiosqlite
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -14,13 +13,18 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from agent_factory.model_provider import ModelError, ModelProvider, read_prompt
+from agent_factory.material_analysis import MaterialAnalysis, analyze_sources, apply_source_evidence
+from agent_factory.material_parsing import SourceSegment
 from agent_factory.models import GraphEdge, GraphNode, Message, ProjectSpec, RequirementAssessment, SessionView
 from agent_factory.generation import materialize_project
 from agent_factory.repair import _apply, _context
-from agent_factory.requirements import compute_progress
+from agent_factory.requirements import compute_progress, validate_requested_capabilities
 from agent_factory.runner import SandboxRunner, ValidationPolicy, ValidationReport, save_report
 from agent_factory.storage import redact
 from agent_factory.workflow_compiler import validate_workflow
+
+ANALYSIS_TOTAL_TIMEOUT = 180.0
+DESIGN_TOTAL_TIMEOUT = 180.0
 
 
 class FactoryState(TypedDict, total=False):
@@ -36,31 +40,17 @@ class FactoryState(TypedDict, total=False):
     validation: dict[str, Any] | None
     repairs: list[dict[str, Any]]
     repair_count: int
+    material_version: int
+    material_analysis: dict[str, Any] | None
 
 
-def validate_requested_capabilities(spec: ProjectSpec, messages: list[dict[str, str]]) -> None:
-    """Catch explicit requirements that a syntactically valid design could omit."""
-    text = "。".join(message.get("content", "") for message in messages if message.get("role") == "user")
-    sentences = re.split(r"[。；;\n]", text)
-    positive_model = any(
-        re.search(r"(?:调用|使用|接入|通过).{0,18}(?:模型|大模型|LLM)", sentence, re.IGNORECASE)
-        and not re.search(r"(?:不|无需|不要|禁止|不需要).{0,6}(?:调用|使用|接入).{0,18}(?:模型|大模型|LLM)", sentence, re.IGNORECASE)
-        for sentence in sentences
-    )
-    if positive_model and not any(node.kind == "llm" for node in spec.nodes):
-        raise ValueError("用户明确要求调用模型，设计必须包含 llm 节点。")
-    if re.search(r"统计.{0,4}字符(?:数|长度)?|字符(?:数|长度)?统计", text) and not any(
-            node.kind == "tool" and node.tool == "count_text" for node in spec.nodes):
-        raise ValueError("用户要求统计字符，设计必须包含 count_text 工具节点。")
-    threshold = re.search(r"(?<!不)(?:超过|大于|多于)\s*(\d+)\s*(?:个)?字符", text)
-    if threshold and not any(edge.condition == "length_gt:" + threshold.group(1) for edge in spec.edges):
-        raise ValueError(f"用户要求按字符长度分支，需包含 length_gt:{threshold.group(1)} 条件。")
 
 
 class FactoryRuntime:
-    def __init__(self, connection: aiosqlite.Connection, provider: ModelProvider, secrets: list[str], runner: SandboxRunner | None) -> None:
+    def __init__(self, connection: aiosqlite.Connection, provider: ModelProvider, secrets: list[str], runner: SandboxRunner | None, material_loader: Callable | None = None) -> None:
         self.connection = connection
         self.provider = provider
+        self.material_loader = material_loader
         self.secrets = tuple(secrets)
         self.runner = runner or SandboxRunner()
         try:
@@ -97,10 +87,11 @@ class FactoryRuntime:
 
     @classmethod
     async def open(cls, path: Path, provider: ModelProvider, *, secrets: list[str] | None = None,
-                   runner: SandboxRunner | None = None) -> FactoryRuntime:
+                   runner: SandboxRunner | None = None, material_loader: Callable | None = None) -> FactoryRuntime:
         path.parent.mkdir(parents=True, exist_ok=True)
         connection = await aiosqlite.connect(path)
-        return cls(connection, provider, secrets or [], runner)
+        await connection.execute("PRAGMA secure_delete=ON")
+        return cls(connection, provider, secrets or [], runner, material_loader)
 
     async def close(self) -> None:
         await self.connection.close()
@@ -115,7 +106,21 @@ class FactoryRuntime:
 
     async def _analyze(self, state: FactoryState) -> dict[str, Any]:
         try:
-            assessment = await self.provider.analyze([Message.model_validate(message) for message in state["messages"]])
+            async with asyncio.timeout(ANALYSIS_TOTAL_TIMEOUT):
+                messages = [Message.model_validate(message) for message in state["messages"]]
+                material_version, sources, incomplete = (self.material_loader(state["project_id"]) if self.material_loader
+                                                         else (0, [], []))
+                cached = state.get("material_analysis") if state.get("material_version") == material_version else None
+                analysis = MaterialAnalysis.model_validate(cached) if cached else await analyze_sources(
+                    self.provider, sources, incomplete=incomplete)
+                if (sources or incomplete) and hasattr(self.provider, "analyze_with_sources"):
+                    assessment = await self.provider.analyze_with_sources(messages, analysis.claims)
+                else:
+                    assessment = await self.provider.analyze(messages)
+                assessment = apply_source_evidence(assessment, analysis, user_messages=messages, strict_user=bool(sources or incomplete))
+        except TimeoutError:
+            return {"phase": "error", "error": "需求分析超时，请缩小资料范围后重试。", "spec": None,
+                    "events": self._event(state, "error", "需求分析超时。")}
         except ModelError as exc:
             return {"phase": "error", "error": redact(str(exc), self.secrets), "spec": None,
                     "events": self._event(state, "error", str(exc))}
@@ -130,6 +135,7 @@ class FactoryRuntime:
             question = None
         updates: dict[str, Any] = {
             "assessment": assessment.model_dump(), "question": question, "error": None,
+            "material_version": material_version, "material_analysis": analysis.model_dump(),
             "phase": "waiting" if question else "designing", "spec": None,
             "events": self._event(state, "analysis", "需求已分析，等待补充。" if question else "关键需求已明确。"),
         }
@@ -151,20 +157,27 @@ class FactoryRuntime:
     async def _design(self, state: FactoryState) -> dict[str, Any]:
         try:
             assessment = RequirementAssessment.model_validate(state["assessment"])
+            deadline = asyncio.get_running_loop().time() + DESIGN_TOTAL_TIMEOUT
             for attempt in range(3):
-                spec = await self.provider.design(assessment)
+                remaining = max(0.001, deadline - asyncio.get_running_loop().time())
+                spec = await asyncio.wait_for(self.provider.design(assessment), timeout=remaining)
                 try:
                     if spec.kind == "factory":
                         spec = self._factory_spec(spec)
                     else:
                         validate_workflow(spec)
-                        validate_requested_capabilities(spec, state["messages"])
+                        documented = [{"role": "user", "content": item.value or ""} for item in assessment.items
+                                      if item.status == "confirmed" and item.source == "document" and item.evidence]
+                        validate_requested_capabilities(spec, [*state["messages"], *documented])
                     break
                 except ValueError as exc:
                     if attempt == 2:
                         return {"phase": "error", "error": redact(f"工作流设计仍有问题：{exc}", self.secrets), "spec": None,
                                 "events": self._event(state, "error", "工作流设计校验未通过。")}
                     assessment = assessment.model_copy(update={"summary": assessment.summary + "\n请修正上次设计的问题：" + str(exc)})
+        except TimeoutError:
+            return {"phase": "error", "error": "工作流设计超时，请稍后重试。", "spec": None,
+                    "events": self._event(state, "error", "工作流设计超时。")}
         except ModelError as exc:
             return {"phase": "error", "error": redact(str(exc), self.secrets), "spec": None,
                     "events": self._event(state, "error", str(exc))}
@@ -238,7 +251,9 @@ class FactoryRuntime:
             spec = ProjectSpec.model_validate(state["spec"])
             if spec.kind == "factory":
                 spec = self._factory_spec(spec)
-            await asyncio.to_thread(materialize_project, spec, Path(state["output_path"]))
+            await asyncio.to_thread(materialize_project, spec, Path(state["output_path"]),
+                                    assessment=RequirementAssessment.model_validate(state["assessment"]),
+                                    material_version=state.get("material_version", 0))
             return {"phase": "validating", "spec": spec.model_dump(),
                     "events": self._event(state, "generation", "项目文件已生成，开始验证。")}
         except (OSError, ValueError) as exc:
@@ -252,7 +267,7 @@ class FactoryRuntime:
             edge.condition and edge.condition not in {"always", "otherwise"}
             and not edge.condition.startswith(("length_gt:", "contains:")) for edge in spec.edges
         )
-        needs_tools = any(node.tool == "http_request" for node in spec.nodes)
+        needs_tools = any(node.tool in {"http_request", "business_write"} for node in spec.nodes)
         policy = ValidationPolicy(timeout_seconds=300 if spec.kind == "factory" else 180,
                                   require_live_model=bool(needs_model), require_live_tools=needs_tools)
         report = await asyncio.to_thread(self.runner.validate, Path(state["output_path"]), policy)
@@ -297,17 +312,20 @@ class FactoryRuntime:
             assessment=assessment, progress=compute_progress(assessment.items) if assessment else None,
             question=values.get("question"), spec=values.get("spec"), error=values.get("error"),
             events=values.get("events", []), validation=values.get("validation"), output_path=values.get("output_path"),
+            material_version=values.get("material_version", 0), material_analysis=values.get("material_analysis"),
         )
 
     async def start(self, project_id: str, request: str) -> SessionView:
         config = self._config(project_id)
         if not request.strip():
-            raise ValueError("请输入产品需求")
+            _, sources, incomplete = self.material_loader(project_id) if self.material_loader else (0, [], [])
+            if not sources and not incomplete:
+                raise ValueError("请输入产品需求或上传资料")
         async with self._locks.setdefault(project_id, asyncio.Lock()):
             snapshot = await self.graph.aget_state(config)
             if snapshot.values:
                 raise ValueError("项目已存在")
-            initial = {"project_id": project_id, "messages": [{"role": "user", "content": redact(request, self.secrets)}],
+            initial = {"project_id": project_id, "messages": ([{"role": "user", "content": redact(request, self.secrets)}] if request.strip() else []),
                        "phase": "analyzing", "assessment": None, "question": None, "spec": None,
                        "error": None, "events": []}
             await self.graph.ainvoke(initial, config)
@@ -320,23 +338,41 @@ class FactoryRuntime:
         return self._view(snapshot.values)
 
     async def reply(self, project_id: str, message: str) -> SessionView:
+        async with self._locks.setdefault(project_id, asyncio.Lock()):
+            return await self._reply_locked(project_id, message)
+
+    async def _reply_locked(self, project_id: str, message: str) -> SessionView:
         if not message.strip():
             raise ValueError("请输入回答")
         config = self._config(project_id)
+        snapshot = await self.graph.aget_state(config)
+        if not snapshot.values:
+            raise KeyError(project_id)
+        safe_message = redact(message, self.secrets)
+        if snapshot.next and snapshot.values.get("phase") == "waiting":
+            await self.graph.ainvoke(Command(resume=safe_message), config)
+        elif snapshot.next and snapshot.values.get("phase") == "designed":
+            await self.graph.ainvoke(Command(resume={"action": "revise", "message": safe_message}), config)
+        else:
+            messages = [*snapshot.values.get("messages", []), {"role": "user", "content": safe_message}]
+            await self.graph.ainvoke({"messages": messages, "phase": "analyzing", "question": None,
+                                      "error": None, "spec": None}, config)
+        return await self.get(project_id)
+
+    async def refresh_materials(self, project_id: str) -> SessionView:
         async with self._locks.setdefault(project_id, asyncio.Lock()):
-            snapshot = await self.graph.aget_state(config)
-            if not snapshot.values:
-                raise KeyError(project_id)
-            safe_message = redact(message, self.secrets)
-            if snapshot.next and snapshot.values.get("phase") == "waiting":
-                await self.graph.ainvoke(Command(resume=safe_message), config)
-            elif snapshot.next and snapshot.values.get("phase") == "designed":
-                await self.graph.ainvoke(Command(resume={"action": "revise", "message": safe_message}), config)
-            else:
-                messages = [*snapshot.values.get("messages", []), {"role": "user", "content": safe_message}]
-                await self.graph.ainvoke({"messages": messages, "phase": "analyzing", "question": None,
-                                          "error": None, "spec": None}, config)
-            return await self.get(project_id)
+            return await self._refresh_materials_locked(project_id)
+
+    async def _refresh_materials_locked(self, project_id: str) -> SessionView:
+        config = self._config(project_id)
+        snapshot = await self.graph.aget_state(config)
+        if not snapshot.values:
+            raise KeyError(project_id)
+        await self.graph.aupdate_state(config, {"phase": "analyzing", "assessment": None, "question": None,
+                                               "spec": None, "validation": None, "output_path": None,
+                                               "error": None, "material_analysis": None}, as_node="clarify")
+        await self.graph.ainvoke(None, config)
+        return await self.get(project_id)
 
     async def generate(self, project_id: str, destination: Path) -> SessionView:
         config = self._config(project_id)

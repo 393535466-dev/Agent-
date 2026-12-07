@@ -124,3 +124,30 @@ def test_generation_reports_current_validation_stage(tmp_path):
             assert "验证" in view["generation_stage"]
         finally:
             release.set()
+
+
+def test_user_can_confirm_manual_requirements_review(tmp_path):
+    from agent_factory.api import create_app
+    from agent_factory.runner import SandboxEvidence, SandboxRunner
+    from test_generation import branch_spec
+    class Provider(ClarifyingProvider):
+        async def design(self, assessment): return branch_spec()
+    spec=branch_spec()
+    class Runtime:
+        def available(self): return True
+        def run(self, archive, timeout_seconds):
+            return SandboxEvidence(nodes=[n.id for n in spec.nodes], edges=[e.model_dump() for e in spec.edges], offline_passed=True)
+    with TestClient(create_app(tmp_path,Provider(),SandboxRunner(Runtime()))) as client:
+        ident=client.post('/api/projects',json={'request':'产品经理需要生成工作流'}).json()['project_id']
+        assert client.post(f'/api/projects/{ident}/generate').status_code==202
+        for _ in range(100):
+            state=client.get(f'/api/projects/{ident}').json()
+            if state['phase']!='generating':break
+            time.sleep(.02)
+        assert state['phase']=='partial' and state['validation']['requirements']['status']=='blocked'
+        assert client.post(f'/api/projects/{ident}/acceptance',json={'confirm_reviewed':False}).status_code==400
+        approved=client.post(f'/api/projects/{ident}/acceptance',json={'confirm_reviewed':True})
+        assert approved.status_code==200 and approved.json()['phase']=='passed'
+        assert approved.json()['validation']['requirements']['status']=='passed'
+        with zipfile.ZipFile(io.BytesIO(client.get(f'/api/projects/{ident}/artifact').content)) as archive:
+            assert json.loads(archive.read('validation/report.json'))['requirements']['status']=='passed'

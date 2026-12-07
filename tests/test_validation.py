@@ -102,3 +102,47 @@ def test_uncovered_branch_cannot_be_reported_as_all_passed(tmp_path):
     assert report.overall == "partial"
     assert report.coverage.status == "blocked"
     assert "otherwise" in report.coverage.detail
+
+
+def test_validation_uses_confirmed_requirement_snapshot(tmp_path):
+    from agent_factory.generation import materialize_project
+    from agent_factory.models import RequirementAssessment, RequirementItem
+    from agent_factory.runner import SandboxRunner, ValidationPolicy
+    spec = branch_spec()
+    assessment = RequirementAssessment(summary='产品', items=[RequirementItem(id='model',label='模型',status='confirmed',source='user',value='需要调用模型总结文本')])
+    project = materialize_project(spec, tmp_path / 'project', assessment=assessment, material_version=3)
+    snapshot = json.loads((project.root / 'docs' / 'requirements.json').read_text())
+    assert snapshot['material_version'] == 3 and snapshot['items'][0]['value'] == '需要调用模型总结文本'
+    report = SandboxRunner().validate(project.root, ValidationPolicy(require_live_model=False))
+    assert report.static.status == 'failed' and '模型' in report.static.detail
+
+
+def test_unmapped_acceptance_is_not_reported_fully_verified(tmp_path):
+    from agent_factory.generation import materialize_project
+    from agent_factory.models import RequirementAssessment, RequirementItem
+    from agent_factory.runner import SandboxEvidence, SandboxRunner, ValidationPolicy
+    spec=branch_spec()
+    assessment=RequirementAssessment(summary='产品',items=[RequirementItem(id='acceptance',label='验收条件',status='confirmed',source='user',value='用户能够正确处理客户数据')])
+    class Runtime:
+        def available(self): return True
+        def run(self, archive, timeout_seconds):
+            return SandboxEvidence(nodes=[n.id for n in spec.nodes],edges=[e.model_dump() for e in spec.edges],offline_passed=True)
+    project=materialize_project(spec,tmp_path/'project',assessment=assessment,material_version=2)
+    report=SandboxRunner(Runtime()).validate(project.root,ValidationPolicy(require_live_model=False))
+    assert report.requirements.status=='blocked'
+    assert report.overall=='partial'
+
+
+def test_unmapped_confirmed_function_does_not_count_as_fully_verified(tmp_path):
+    from agent_factory.generation import materialize_project
+    from agent_factory.models import RequirementAssessment, RequirementItem
+    from agent_factory.runner import SandboxEvidence, SandboxRunner, ValidationPolicy
+    spec=branch_spec()
+    assessment=RequirementAssessment(summary='产品',items=[RequirementItem(id='feature',label='核心功能',status='confirmed',source='user',value='必须向客户发送确认邮件')])
+    class Runtime:
+        def available(self): return True
+        def run(self, archive, timeout_seconds):
+            return SandboxEvidence(nodes=[n.id for n in spec.nodes],edges=[e.model_dump() for e in spec.edges],offline_passed=True)
+    project=materialize_project(spec,tmp_path/'project',assessment=assessment)
+    report=SandboxRunner(Runtime()).validate(project.root,ValidationPolicy(require_live_model=False))
+    assert report.requirements.status == 'blocked' and report.overall == 'partial'

@@ -10,7 +10,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_factory.models import ProjectSpec
+from agent_factory.models import ProjectSpec, RequirementAssessment
 from agent_factory.storage import redact
 from agent_factory.workflow_compiler import validate_workflow
 
@@ -63,7 +63,8 @@ def validate_project_spec(spec: ProjectSpec) -> None:
         raise ValueError("工厂工作流边引用了不存在的节点。")
 
 
-def materialize_project(spec: ProjectSpec, destination: Path) -> GeneratedProject:
+def materialize_project(spec: ProjectSpec, destination: Path, *, assessment: RequirementAssessment | None = None,
+                        material_version: int = 0) -> GeneratedProject:
     safe_spec = ProjectSpec.model_validate(redact(spec.model_dump()))
     validate_project_spec(safe_spec)
     if destination.is_symlink() or destination.exists():
@@ -76,9 +77,16 @@ def materialize_project(spec: ProjectSpec, destination: Path) -> GeneratedProjec
         shutil.copytree(template, destination, dirs_exist_ok=True)
         core = destination / "backend" / "agent_factory"
         core.mkdir(parents=True, exist_ok=True)
-        for name in ("__init__.py", "models.py", "workflow_compiler.py", "gateway.py", "storage.py"):
+        for name in ("__init__.py", "models.py", "business_tools.py", "workflow_compiler.py", "gateway.py", "storage.py"):
             shutil.copy2(PACKAGE / name, core / name)
     backend = destination / "backend"
+    if safe_spec.business_tools:
+        (backend / "business_tools.json").write_text(json.dumps([tool.model_dump() for tool in safe_spec.business_tools], ensure_ascii=False, indent=2), encoding="utf-8")
+        connectors = backend / "connectors"
+        connectors.mkdir(exist_ok=True)
+        (connectors / "business.py").write_text(
+            '"""Implement and review a dedicated test connector before enabling real operations."""\n\n'
+            'def execute_write(parameters):\n    raise NotImplementedError("Real business writes are not connected or authorized.")\n', encoding="utf-8")
     prompts = backend / "prompts"
     prompts.mkdir(parents=True, exist_ok=True)
     (backend / "design.json").write_text(safe_spec.model_dump_json(indent=2), encoding="utf-8")
@@ -90,6 +98,23 @@ def materialize_project(spec: ProjectSpec, destination: Path) -> GeneratedProjec
             (nodes / f"{node.id}.py").write_text(node.code, encoding="utf-8")
     docs = destination / "docs"
     docs.mkdir(exist_ok=True)
+    if assessment is not None:
+        confirmed = []
+        for item in assessment.items:
+            if item.status not in {"confirmed", "accepted"}:
+                continue
+            saved = item.model_dump(exclude={"user_quote", "reason"})
+            saved["evidence"] = [evidence.model_dump(exclude={"quote"}) for evidence in item.evidence]
+            confirmed.append(saved)
+        snapshot = redact({"material_version": material_version, "summary": assessment.summary, "items": confirmed})
+        (docs / "requirements.json").write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+        requirement_lines = ["# 已确认需求和验收依据", "", f"资料版本：{material_version}", ""]
+        for item in snapshot["items"]:
+            requirement_lines.append(f"- {item['label']}：{item.get('value') or item.get('reason') or '已确认'}（来源：{item.get('source')}）")
+            for evidence in item.get('evidence', []):
+                requirement_lines.append(f"  - {evidence['filename']} · {evidence['locator']}（{evidence.get('kind', 'text')}）")
+        requirement_lines.extend(["", "自动运行检查不等于完整业务验收，请逐项核对上述需求。"])
+        (docs / "requirements.md").write_text("\n".join(requirement_lines) + "\n", encoding="utf-8")
     draft = design_mermaid(safe_spec)
     (docs / "workflow.mmd").write_text(draft, encoding="utf-8")
     lines = [f"# {safe_spec.name} 工作流", "", "当前图为设计草图；实际编译图需在隔离验证后确认。", ""]
@@ -118,6 +143,7 @@ def materialize_project(spec: ProjectSpec, destination: Path) -> GeneratedProjec
             "```bash\nexport DEEPSEEK_API_KEY='你的密钥'\nuv run --python 3.12 uvicorn workflow.main:app --host 127.0.0.1 --port 8000\n```\n\n"
             "浏览器打开 http://127.0.0.1:8000。修改 `backend/design.json`、`backend/prompts/` 和 `backend/nodes/` 可调整工作流、提示词及自定义节点。\n"
             "如包含 HTTP 工具，本地运行需要单独配置只读 `BUSINESS_PROXY_URL`；未配置时工具调用会报错。\n"
+            "业务工具声明位于 `backend/business_tools.json`，写入连接器骨架位于 `backend/connectors/`；写入节点目前只模拟，不会实际写入。\n"
             "`docs/workflow.mmd` 初始为设计草图，实际编译图和运行状态以验证报告为准。\n",
             encoding="utf-8",
         )

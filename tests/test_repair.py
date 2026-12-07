@@ -99,3 +99,13 @@ async def test_repair_cannot_write_outside_project(tmp_path):
     assert result.overall == "failed"
     assert not (tmp_path.parent / "outside.py").exists()
     assert "路径" in result.repairs[-1]["summary"]
+
+
+def test_automatic_repair_cannot_rewrite_confirmed_requirement_snapshot(tmp_path):
+    import pytest
+    from agent_factory.repair import FileEdit, RepairPatch, _apply
+    snapshot = tmp_path / 'docs' / 'requirements.json'; snapshot.parent.mkdir(); snapshot.write_text('{"items": []}')
+    patch = RepairPatch(summary='erase criteria', edits=[FileEdit(path='docs/requirements.json', content='{}')])
+    with pytest.raises(ValueError, match='需求'):
+        _apply(tmp_path, patch)
+    assert snapshot.read_text() == '{"items": []}'

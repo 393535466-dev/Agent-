@@ -4,8 +4,20 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from agent_factory.business_tools import BusinessToolSpec
+
 
 RequirementStatus = Literal["confirmed", "accepted", "pending", "not_applicable"]
+
+
+class EvidenceReference(BaseModel):
+    material_id: str = ""
+    segment_id: str
+    filename: str
+    path: str
+    locator: str
+    quote: str = Field(default="", max_length=500)
+    kind: str = "text"
 
 
 class RequirementItem(BaseModel):
@@ -16,6 +28,8 @@ class RequirementItem(BaseModel):
     value: str | None = None
     source: str = "agent"
     reason: str = ""
+    evidence: list[EvidenceReference] = Field(default_factory=list)
+    user_quote: str = Field(default="", max_length=500)
 
 
 class Progress(BaseModel):
@@ -70,6 +84,7 @@ class ProjectSpec(BaseModel):
     sample_input: str = "示例输入"
     state_fields: list[str] = Field(default_factory=list)
     test_cases: list[WorkflowTestCase] = Field(default_factory=list, max_length=4)
+    business_tools: list[BusinessToolSpec] = Field(default_factory=list, max_length=30)
     nodes: list[GraphNode]
     edges: list[GraphEdge]
 
@@ -91,3 +106,5 @@ class SessionView(BaseModel):
     events: list[SessionEvent] = Field(default_factory=list)
     validation: dict | None = None
     output_path: str | None = None
+    material_version: int = 0
+    material_analysis: dict | None = None

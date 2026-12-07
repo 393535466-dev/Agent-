@@ -139,3 +139,19 @@ async def test_design_retries_when_required_model_node_is_missing(tmp_path):
         assert any(node.kind == "llm" for node in view.spec.nodes)
     finally:
         await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_overall_analysis_and_design_have_bounded_duration(tmp_path, monkeypatch):
+    import asyncio
+    import agent_factory.graph as module
+    class SlowAnalysis(ClarifyingProvider):
+        async def analyze(self, messages):
+            await asyncio.sleep(1)
+    monkeypatch.setattr(module, 'ANALYSIS_TOTAL_TIMEOUT', .01, raising=False)
+    runtime = await module.FactoryRuntime.open(tmp_path / 'slow.sqlite', SlowAnalysis())
+    try:
+        result = await runtime.start('slow', '做一个工作流')
+        assert result.phase == 'error' and '超时' in result.error
+    finally:
+        await runtime.close()

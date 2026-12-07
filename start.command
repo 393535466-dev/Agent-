@@ -14,7 +14,7 @@ if [ -z "${DEEPSEEK_API_KEY:-}" ]; then
 fi
 uv sync --locked
 if [ ! -d frontend/node_modules ]; then npm --prefix frontend ci; fi
-if [ ! -f frontend/dist/index.html ]; then npm --prefix frontend run build; fi
+npm --prefix frontend run build
 server_port=$(uv run --locked python -c 'import socket,sys; s=socket.socket(); p=int(sys.argv[1]);
 try: s.bind(("127.0.0.1",p))
 except OSError: s.bind(("127.0.0.1",0))

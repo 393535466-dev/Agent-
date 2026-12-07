@@ -15,6 +15,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from agent_factory.models import GraphEdge, GraphNode, ProjectSpec
+from agent_factory.business_tools import simulate_business_tool
 from agent_factory.gateway import gateway_available, request_gateway
 
 
@@ -84,6 +85,14 @@ def validate_workflow(spec: ProjectSpec) -> None:
         raise ValueError("工作流必须有且只有一个输入节点。")
     if not any(node.kind == "output" for node in spec.nodes):
         raise ValueError("工作流至少需要一个输出节点。")
+    tools = {tool.id: tool for tool in spec.business_tools}
+    if len(tools) != len(spec.business_tools):
+        raise ValueError("业务工具标识不能重复。")
+    for node in spec.nodes:
+        if node.kind == "tool" and node.tool == "business_write":
+            contract = tools.get(node.tool_parameters.get("business_tool_id", ""))
+            if not contract or contract.effect != "write":
+                raise ValueError("模拟写入节点必须引用写入类业务工具声明。")
     outgoing: dict[str, list[GraphEdge]] = defaultdict(list)
     for edge in spec.edges:
         if edge.source not in nodes or edge.target not in nodes:
@@ -194,6 +203,11 @@ def build_workflow(spec: ProjectSpec, *, model_call: ModelCall | None = None, ch
                 if node.tool == "count_text":
                     count = len(state.get("input", ""))
                     return {"value": str(count), "character_count": count, "history": [event]}
+                if node.tool == "business_write":
+                    contract = next(tool for tool in spec.business_tools if tool.id == node.tool_parameters["business_tool_id"])
+                    simulated = simulate_business_tool(contract, {"input": value})
+                    event["status"] = "simulated"
+                    return {"value": json.dumps(simulated, ensure_ascii=False), "history": [event]}
                 if node.tool == "http_request":
                     if gateway_available():
                         try:

@@ -148,12 +148,13 @@ def test_export_omits_environment_and_secrets_and_rejects_symlinks(tmp_path):
     from agent_factory.generation import export_project, materialize_project
 
     project = materialize_project(branch_spec(), tmp_path / "generated")
-    (project.root / ".env").write_text("DEEPSEEK_API_KEY=sk-example-secret-for-test-123456", encoding="utf-8")
-    (project.root / "notes.txt").write_text("secret sk-example-secret-for-test-123456", encoding="utf-8")
+    fake_key = "sk-" + "example-secret-for-test-123456"
+    (project.root / ".env").write_text("DEEPSEEK_API_KEY=" + fake_key, encoding="utf-8")
+    (project.root / "notes.txt").write_text("secret " + fake_key, encoding="utf-8")
     data = export_project(project)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         assert ".env" not in archive.namelist()
-        assert b"sk-example-secret-for-test-123456" not in archive.read("notes.txt")
+        assert fake_key.encode() not in archive.read("notes.txt")
 
     (project.root / "escape").symlink_to(tmp_path / "outside")
     with pytest.raises(ValueError, match="链接"):
@@ -169,3 +170,14 @@ def test_export_preserves_executable_start_script(tmp_path):
     script.chmod(0o755)
     with zipfile.ZipFile(io.BytesIO(export_project(project))) as archive:
         assert (archive.getinfo("start.command").external_attr >> 16) & 0o111
+
+
+def test_exported_requirements_keep_location_without_user_conversation_or_source_quote(tmp_path):
+    from agent_factory.generation import materialize_project
+    from agent_factory.models import EvidenceReference, RequirementAssessment, RequirementItem
+    assessment = RequirementAssessment(summary='日报', items=[RequirementItem(id='goal', label='目标', status='confirmed', source='document', value='生成日报',
+        user_quote='PRIVATE_USER_CONVERSATION_SENTINEL', evidence=[EvidenceReference(material_id='m', segment_id='s', filename='prd.md', path='prd.md', locator='第 2 页', quote='PRIVATE_SOURCE_QUOTE_SENTINEL')])])
+    project=materialize_project(branch_spec(),tmp_path/'generated',assessment=assessment,material_version=4)
+    for path in (project.root/'docs'/'requirements.json',project.root/'docs'/'requirements.md'):
+        text=path.read_text(); assert 'PRIVATE_USER_CONVERSATION_SENTINEL' not in text and 'PRIVATE_SOURCE_QUOTE_SENTINEL' not in text
+        assert '第 2 页' in text

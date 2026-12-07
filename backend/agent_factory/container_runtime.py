@@ -18,7 +18,7 @@ import httpx
 from agent_factory.runner import SandboxEvidence
 from agent_factory.storage import redact
 
-IMAGE = "agent-factory-sandbox:0.1"
+IMAGE = "agent-factory-sandbox:0.2"
 MAX_CAPTURE = 1024 * 1024
 
 
